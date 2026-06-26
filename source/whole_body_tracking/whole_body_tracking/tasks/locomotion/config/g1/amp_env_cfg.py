@@ -60,10 +60,13 @@ class G1VelocityAmpFlatEnvCfg_PLAY(G1VelocityAmpFlatEnvCfg):
         import whole_body_tracking.tasks.locomotion.mdp as mdp
 
         self.commands.base_velocity.ranges = mdp.UniformVelocityCommandCfg.Ranges(
-            lin_vel_x=(-1.0, 1.0),
+            lin_vel_x=(-1.0, 2.0),
             lin_vel_y=(-0.5, 0.5),
-            ang_vel_z=(-1.0, 1.0),
+            ang_vel_z=(-1.5, 1.5),
             heading=(-math.pi, math.pi),
         )
+        # Keep full command ranges from step 0 (training curriculum would narrow them on reset).
+        self.curriculum.widen_velocity_commands = None
+        self.curriculum.ramp_push_velocity = None
         # Disable push disturbances during evaluation.
         self.events.push_robot = None

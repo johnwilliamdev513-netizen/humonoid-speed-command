@@ -1,8 +1,22 @@
 # skrl AMP agent configuration for Velocity-AMP-Flat-G1-v0
 #
-# Policy obs:  99-dim  (base_lin_vel + base_ang_vel + proj_grav + cmd + jpos + jvel + action)
-# AMP obs:    166-dim  (2 frames x 83-dim per-frame AMP state)
-# Actions:     29-dim  (all G1 joints, joint-position targets)
+# Hierarchical design: the trained high-level actor (this policy) emits a 64-dim
+# reference frame.  A frozen rsl_rl tracking policy (low level, not trained here)
+# decodes that reference into 29 joint targets that actually drive the robot.
+# The AMP discriminator scores the *resulting robot motion* for style.
+#
+# Policy obs:  99-dim  (base_lin_vel + base_ang_vel + proj_grav + cmd
+#                        + jpos + jvel + last_tracker_action)
+#   Note: 'last_tracker_action' (29-dim) is the frozen tracker's previous output,
+#         which appears as 'actions' in the observation manager.
+# AMP obs:    172-dim  (2 frames x 86-dim: 83-dim per-frame AMP state + 3-dim context vel)
+#               context vel = clip's own pelvis (vx, vy, ω_z) for reference frames;
+#                             commanded (vx, vy, ω_z) for on-policy frames.
+# Actions:     64-dim  (high-level reference frame, decoded inside the env)
+#   [0:3]   anchor position offset in robot-anchor frame (scaled, meters)
+#   [3:6]   anchor orientation as axis-angle -> expanded to 6D rotation in env
+#   [6:35]  joint-position residual (added to default pose)
+#   [35:64] reference joint velocities (scaled rad/s)
 #
 # Training stages (set in training script via curriculum / CLI overrides):
 #   Stage 0 (0 – 2000 iter):  narrow cmd range, style-heavy  w_task=0.3 w_style=0.7
@@ -27,7 +41,7 @@ models:
     clip_log_std: True
     min_log_std: -20.0
     max_log_std: 2.0
-    initial_log_std: -2.9
+    initial_log_std: -1.6      # std≈0.20; was -2.9 (std≈0.055, too deterministic for 64-dim)
     fixed_log_std: False       # allow log_std to be learned
     network:
       - name: net
@@ -51,7 +65,7 @@ models:
     clip_actions: False
     network:
       - name: net
-        input: OBSERVATIONS    # 166-dim AMP transition (2 x 83)
+        input: OBSERVATIONS    # 172-dim AMP transition (2 x 86: 83 motion + 3 context vel)
         layers: [1024, 512]
         activations: relu
     output: ONE
@@ -100,7 +114,7 @@ agent:
   learning_rate: 1.0e-4
   learning_rate_scheduler: KLAdaptiveLR
   learning_rate_scheduler_kwargs:
-    kl_threshold: 0.01
+    kl_threshold: 0.016        # was 0.01; looser threshold prevents premature LR decay on 64-dim policy
 
   # --- normalisation ---
   state_preprocessor: RunningStandardScaler
@@ -119,16 +133,19 @@ agent:
   clip_predicted_values: True
 
   # --- loss scales ---
-  entropy_loss_scale: 0.005    # small exploration bonus
+  entropy_loss_scale: 0.01     # was 0.005; stronger exploration bonus for large action space
   value_loss_scale: 2.5
-  discriminator_loss_scale: 5.0
+  discriminator_loss_scale: 2.5  # was 5.0; balanced with value_loss_scale so disc does not over-train
 
   # --- AMP-specific ---
   amp_batch_size: 512
   task_reward_weight: 0.5      # stage-1 default; tune per stage
   style_reward_weight: 0.5
   discriminator_batch_size: 4096
-  discriminator_reward_scale: 2.0
+  discriminator_reward_scale: 0.5   # stage-0/2: 0.5, stage-1: 0.7 (reduced from 0.7
+                                   # for stage-2 DR: policy motion diverges from clean
+                                   # reference clips under domain randomisation, causing
+                                   # discriminator to over-penalise physically valid gaits)
   discriminator_logit_regularization_scale: 0.05
   discriminator_gradient_penalty_scale: 5.0
   discriminator_weight_decay_scale: 1.0e-4
@@ -139,7 +156,7 @@ agent:
   experiment:
     directory: "g1_amp_velocity"
     experiment_name: ""
-    write_interval: auto
+    write_interval: 100        # scalars flushed every 100 env steps (~4 PPO updates)
     checkpoint_interval: 500
 
 

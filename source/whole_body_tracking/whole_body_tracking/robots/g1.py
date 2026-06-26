@@ -4,6 +4,8 @@ from isaaclab.assets.articulation import ArticulationCfg
 
 from whole_body_tracking.assets import ASSET_DIR
 
+# Persistent USD cache for URDF conversion (avoids random /tmp dirs and Windows file-lock races).
+G1_USD_DIR = f"{ASSET_DIR}/unitree_description/usd/g1_cylinder"
 ARMATURE_5020 = 0.003609725
 ARMATURE_7520_14 = 0.010177520
 ARMATURE_7520_22 = 0.025101925
@@ -27,6 +29,7 @@ G1_CYLINDER_CFG = ArticulationCfg(
         fix_base=False,
         replace_cylinders_with_capsules=True,
         asset_path=f"{ASSET_DIR}/unitree_description/urdf/g1/main.urdf",
+        usd_dir=G1_USD_DIR,
         activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=False,

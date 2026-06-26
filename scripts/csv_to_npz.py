@@ -311,6 +311,8 @@ def run_simulator(
 
     motion, output_path, csv_path = result
     log = _fresh_log(args_cli.output_fps)
+    log["dof_names"] = np.array(robot.data.joint_names)
+    log["body_names"] = np.array(robot.data.body_names)
     file_saved = False
 
     # Simulation loop
@@ -364,6 +366,8 @@ def run_simulator(
                 break
             motion, output_path, csv_path = result
             log = _fresh_log(args_cli.output_fps)
+            log["dof_names"] = np.array(robot.data.joint_names)
+            log["body_names"] = np.array(robot.data.body_names)
             file_saved = False
 
     total = len(completed) + len(failed)

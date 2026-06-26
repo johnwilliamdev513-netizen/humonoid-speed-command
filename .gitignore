@@ -25,7 +25,6 @@
 **/outputs/*
 **/videos/*
 **/.neptune/*
-**/wandb/*
 docker/artifacts/
 *.tmp
 *.pt
@@ -46,3 +45,5 @@ outputs/
 assets/
 motions/
 policy/
+logs/
+source/whole_body_tracking/whole_body_tracking/assets/unitree_description/usd/

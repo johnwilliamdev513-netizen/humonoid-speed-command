@@ -22,7 +22,7 @@ gym.register(
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": amp_env_cfg.G1VelocityAmpFlatEnvCfg,
-        "skrl_amp_cfg_entry_point": f"{agents.__name__}.skrl_amp_cfg",
+        "skrl_amp_cfg_entry_point": f"{agents.__name__}:skrl_amp_cfg.yaml",
     },
 )
 
@@ -32,6 +32,6 @@ gym.register(
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": amp_env_cfg.G1VelocityAmpFlatEnvCfg_PLAY,
-        "skrl_amp_cfg_entry_point": f"{agents.__name__}.skrl_amp_cfg",
+        "skrl_amp_cfg_entry_point": f"{agents.__name__}:skrl_amp_cfg.yaml",
     },
 )

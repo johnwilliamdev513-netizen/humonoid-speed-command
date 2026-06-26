@@ -7,15 +7,23 @@ MotionCommand).
 
 NPZ keys required per clip
 --------------------------
-dof_names          : (num_dofs,)   str array
-body_names         : (num_bodies,) str array
-dof_positions      : (T, num_dofs)         float32
-dof_velocities     : (T, num_dofs)         float32
-body_positions     : (T, num_bodies, 3)    float32
-body_rotations     : (T, num_bodies, 4)    float32  wxyz
-body_linear_velocities  : (T, num_bodies, 3)  float32
-body_angular_velocities : (T, num_bodies, 3)  float32
-fps                : scalar int/float
+Either the AMP locomotion schema::
+
+    dof_names, body_names
+    dof_positions, dof_velocities
+    body_positions, body_rotations          # wxyz quaternions
+    body_linear_velocities, body_angular_velocities
+    fps
+
+Or the tracking-task schema produced by ``scripts/csv_to_npz.py``::
+
+    joint_pos, joint_vel
+    body_pos_w, body_quat_w                 # wxyz quaternions
+    body_lin_vel_w, body_ang_vel_w
+    fps
+
+When ``dof_names`` / ``body_names`` are absent, pass ``joint_names`` and
+``body_names`` from the articulation to :class:`AmpMotionLoader`.
 """
 
 from __future__ import annotations
@@ -82,25 +90,119 @@ _G1_BODY_SWAP_PAIRS: list[tuple[str, str]] = [
 ]
 
 
+def _as_str_list(values) -> list[str]:
+    return [str(v) for v in np.asarray(values).tolist()]
+
+
+def _parse_npz_clip(
+    data: np.lib.npyio.NpzFile,
+    *,
+    default_dof_names: Sequence[str] | None = None,
+    default_body_names: Sequence[str] | None = None,
+) -> dict:
+    """Normalize tracking-task and AMP locomotion NPZ schemas."""
+    files = set(data.files)
+
+    if "dof_positions" in files:
+        dof_positions = data["dof_positions"]
+        dof_velocities = data["dof_velocities"]
+        body_positions = data["body_positions"]
+        body_rotations = data["body_rotations"]
+        body_linear_velocities = data["body_linear_velocities"]
+        body_angular_velocities = data["body_angular_velocities"]
+    elif "joint_pos" in files:
+        dof_positions = data["joint_pos"]
+        dof_velocities = data["joint_vel"]
+        body_positions = data["body_pos_w"]
+        body_rotations = data["body_quat_w"]
+        body_linear_velocities = data["body_lin_vel_w"]
+        body_angular_velocities = data["body_ang_vel_w"]
+    else:
+        raise KeyError(
+            "NPZ file does not contain a recognized motion schema. "
+            "Expected AMP keys (dof_positions, ...) or tracking keys (joint_pos, ...)."
+        )
+
+    if "fps" not in files:
+        raise KeyError("NPZ file is missing required key 'fps'.")
+
+    if "dof_names" in files:
+        dof_names = _as_str_list(data["dof_names"])
+    elif default_dof_names is not None:
+        dof_names = list(default_dof_names)
+    else:
+        raise KeyError(
+            "NPZ file is missing 'dof_names'. Re-export with scripts/csv_to_npz.py "
+            "or pass joint_names to AmpMotionLoader."
+        )
+
+    if "body_names" in files:
+        body_names = _as_str_list(data["body_names"])
+    elif default_body_names is not None:
+        body_names = list(default_body_names)
+    else:
+        raise KeyError(
+            "NPZ file is missing 'body_names'. Re-export with scripts/csv_to_npz.py "
+            "or pass body_names to AmpMotionLoader."
+        )
+
+    if dof_positions.shape[1] != len(dof_names):
+        raise ValueError(
+            f"DOF count mismatch in NPZ: {dof_positions.shape[1]} frames vs {len(dof_names)} names."
+        )
+    if body_positions.shape[1] != len(body_names):
+        raise ValueError(
+            f"Body count mismatch in NPZ: {body_positions.shape[1]} bodies vs {len(body_names)} names."
+        )
+
+    return {
+        "dof_names": dof_names,
+        "body_names": body_names,
+        "dof_positions": dof_positions,
+        "dof_velocities": dof_velocities,
+        "body_positions": body_positions,
+        "body_rotations": body_rotations,
+        "body_linear_velocities": body_linear_velocities,
+        "body_angular_velocities": body_angular_velocities,
+        "fps": float(np.asarray(data["fps"]).flat[0]),
+    }
+
+
 class _SingleClip:
     """Wraps one NPZ clip, handling interpolation internals."""
 
-    def __init__(self, path: str, device: torch.device) -> None:
+    def __init__(
+        self,
+        path: str,
+        device: torch.device,
+        *,
+        default_dof_names: Sequence[str] | None = None,
+        default_body_names: Sequence[str] | None = None,
+    ) -> None:
         assert os.path.isfile(path), f"Motion clip not found: {path}"
-        data = np.load(path)
+        with np.load(path) as data:
+            parsed = _parse_npz_clip(
+                data,
+                default_dof_names=default_dof_names,
+                default_body_names=default_body_names,
+            )
 
         self.device = device
-        self._dof_names: list[str] = data["dof_names"].tolist()
-        self._body_names: list[str] = data["body_names"].tolist()
+        self._dof_names: list[str] = parsed["dof_names"]
+        self._body_names: list[str] = parsed["body_names"]
 
-        self.dof_positions = torch.tensor(data["dof_positions"], dtype=torch.float32, device=device)
-        self.dof_velocities = torch.tensor(data["dof_velocities"], dtype=torch.float32, device=device)
-        self.body_positions = torch.tensor(data["body_positions"], dtype=torch.float32, device=device)
-        self.body_rotations = torch.tensor(data["body_rotations"], dtype=torch.float32, device=device)
-        self.body_linear_velocities = torch.tensor(data["body_linear_velocities"], dtype=torch.float32, device=device)
-        self.body_angular_velocities = torch.tensor(data["body_angular_velocities"], dtype=torch.float32, device=device)
+        self.dof_positions = torch.tensor(parsed["dof_positions"], dtype=torch.float32, device=device)
+        self.dof_velocities = torch.tensor(parsed["dof_velocities"], dtype=torch.float32, device=device)
+        self.body_positions = torch.tensor(parsed["body_positions"], dtype=torch.float32, device=device)
+        self.body_rotations = torch.tensor(parsed["body_rotations"], dtype=torch.float32, device=device)
+        self.body_linear_velocities = torch.tensor(
+            parsed["body_linear_velocities"], dtype=torch.float32, device=device
+        )
+        self.body_angular_velocities = torch.tensor(
+            parsed["body_angular_velocities"], dtype=torch.float32, device=device
+        )
 
-        self.dt = float(1.0 / data["fps"])
+        self.dt = 1.0 / parsed["fps"]
         self.num_frames: int = self.dof_positions.shape[0]
         self.duration: float = self.dt * (self.num_frames - 1)
         print(f"[AmpMotionLoader] Loaded '{os.path.basename(path)}': {self.num_frames} frames, {self.duration:.2f}s")
@@ -200,6 +302,8 @@ class AmpMotionLoader:
         mirror:          If True, add mirrored versions of every clip.
         weights:         Optional per-clip weights (same order as *manifest*).
                          Overridden by JSON manifest weights when present.
+        joint_names:     Fallback DOF names when clips omit ``dof_names``.
+        body_names:      Fallback body names when clips omit ``body_names``.
     """
 
     def __init__(
@@ -209,6 +313,8 @@ class AmpMotionLoader:
         *,
         mirror: bool = True,
         weights: list[float] | None = None,
+        joint_names: Sequence[str] | None = None,
+        body_names: Sequence[str] | None = None,
     ) -> None:
         self.device = device
         self.mirror = mirror
@@ -222,7 +328,12 @@ class AmpMotionLoader:
         self._raw_weights: list[float] = []
 
         for i, p in enumerate(paths):
-            clip = _SingleClip(p, device)
+            clip = _SingleClip(
+                p,
+                device,
+                default_dof_names=joint_names,
+                default_body_names=body_names,
+            )
             w = weights[i] if weights and i < len(weights) else 1.0
             self._clips.append(clip)
             self._is_mirrored.append(False)

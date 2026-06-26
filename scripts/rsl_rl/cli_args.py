@@ -25,9 +25,11 @@ def resolve_motion_paths(raw_paths: list[str]) -> list[str]:
     for raw in raw_paths:
         p = pathlib.Path(raw).resolve()
         if p.is_dir():
-            npz_files = sorted(p.glob("*.npz"))
+            npz_files = sorted(p.rglob("*.npz"))
             if not npz_files:
-                raise ValueError(f"No .npz files found in directory: {p}")
+                raise ValueError(
+                    f"No .npz files found in directory (searched recursively): {p}"
+                )
             for f in npz_files:
                 key = str(f)
                 if key not in seen:

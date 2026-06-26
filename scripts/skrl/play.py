@@ -4,8 +4,11 @@ Usage
 -----
 python scripts/skrl/play.py \\
     --task Velocity-AMP-Flat-G1-Play-v0 \\
-    --checkpoint logs/skrl/g1_amp_velocity/<run>/checkpoints/agent_xxxxx.pt \\
-    --motion_manifest path/to/walk_fwd.npz ...
+    --num_envs 4
+
+Omit ``--checkpoint`` to load the latest ``agent_*.pt`` under
+``logs/skrl/g1_amp_velocity/``.  You may also pass a run directory, a
+``checkpoints/`` directory, or a specific ``.pt`` file.
 """
 
 """Launch Isaac Sim Simulator first."""
@@ -53,35 +56,40 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 import whole_body_tracking.tasks  # noqa: F401
 
 
-def _resolve_manifest_from_checkpoint(checkpoint_path: str) -> list[str] | str | None:
-    """Try to recover the motion manifest from env.yaml saved alongside a checkpoint."""
-    env_yaml = pathlib.Path(checkpoint_path).parent.parent / "params" / "env.yaml"
-    if env_yaml.is_file():
-        from isaaclab.utils.io import load_yaml
-        d = load_yaml(str(env_yaml))
-        manifest = d.get("motion_manifest")
-        if manifest:
-            return manifest
-    return None
-
-
 @hydra_task_config(args_cli.task, "skrl_amp_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: dict):
     """Evaluate with skrl AMP agent."""
 
-    if args_cli.checkpoint is None:
-        raise ValueError("--checkpoint is required for evaluation.")
+    log_root = os.path.abspath(
+        os.path.join("logs", "skrl", agent_cfg["agent"]["experiment"]["directory"])
+    )
+    checkpoint_path = cli_args.resolve_checkpoint_path(
+        args_cli.checkpoint,
+        log_root=log_root,
+        load_run=args_cli.load_run,
+    )
+    print(f"[INFO] Loading experiment from directory: {log_root}")
+    print(f"[INFO] Loading checkpoint: {checkpoint_path}")
+
+    # ---- tracking checkpoint (frozen low level) ----
+    if args_cli.tracking_checkpoint is not None:
+        env_cfg.tracking_checkpoint = os.path.abspath(args_cli.tracking_checkpoint)
 
     # ---- motion manifest ----
     manifest = cli_args.resolve_motion_manifest(args_cli.motion_manifest)
-    if manifest is None:
-        manifest = _resolve_manifest_from_checkpoint(args_cli.checkpoint)
-    if manifest is None:
-        raise ValueError(
-            "No motion manifest found. Pass --motion_manifest or use a checkpoint "
-            "whose params/env.yaml records motion_manifest."
+    if manifest is not None:
+        env_cfg.motion_manifest = manifest
+    else:
+        print(
+            "[INFO] No --motion_manifest: skipping clip load and RSI; "
+            "using random velocity commands from the command manager."
         )
-    env_cfg.motion_manifest = manifest
+        env_cfg.motion_manifest = None
+        env_cfg.rsi_fraction = 0.0
+        env_cfg.commands.base_velocity.resampling_time_range = (5.0, 5.0)
+        # Play only needs the policy; AMP motion/replay buffers require reference clips.
+        agent_cfg.pop("motion_dataset", None)
+        agent_cfg.pop("reply_buffer", None)
 
     # ---- overrides ----
     if args_cli.num_envs:
@@ -89,8 +97,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: dict):
     env_cfg.sim.device = args_cli.device or env_cfg.sim.device
     agent_cfg["trainer"]["close_environment_at_exit"] = False
 
-    # Disable recording in eval (runner won't train).
-    log_dir = os.path.dirname(args_cli.checkpoint)
+    # Run root: .../<run>/checkpoints/agent_*.pt -> .../<run>/
+    ckpt_parent = pathlib.Path(checkpoint_path).parent
+    log_dir = str(ckpt_parent.parent if ckpt_parent.name == "checkpoints" else ckpt_parent)
 
     # ---- env ----
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
@@ -105,65 +114,94 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: dict):
     env = SkrlVecEnvWrapper(env, ml_framework="torch")
 
     # ---- load agent (policy only) ----
+    # Runner/agent init would otherwise create a fresh timestamped run under
+    # agent_cfg["experiment"]["directory"] (g1_amp_velocity/) with TensorBoard
+    # events and a checkpoints/ folder — only needed during training.
+    agent_cfg["agent"]["experiment"]["write_interval"] = 0
+    agent_cfg["agent"]["experiment"]["checkpoint_interval"] = 0
+
     from skrl.utils.runner.torch import Runner
     runner = Runner(env, agent_cfg)
-    print(f"[INFO] Loading checkpoint: {args_cli.checkpoint}")
-    runner.agent.load(args_cli.checkpoint)
+    runner.agent.load(checkpoint_path)
     runner.agent.set_running_mode("eval")
 
-    policy = runner.agent.policy
-
-    # ---- export ONNX ----
+    # ---- export policy.pt + policy.onnx ----
+    # NOTE: exports only the HIGH-LEVEL actor (obs -> 64-dim reference).
+    # Full deployment requires both exported policy AND the frozen tracking
+    # checkpoint (env_cfg.tracking_checkpoint / --tracking_checkpoint).
     export_dir = os.path.join(log_dir, "exported")
     os.makedirs(export_dir, exist_ok=True)
     try:
-        _export_amp_policy_onnx(env.unwrapped, policy, export_dir)
+        _export_amp_policy(env.unwrapped, runner.agent, export_dir)
     except Exception as exc:
-        print(f"[WARN] ONNX export skipped: {exc}")
+        print(f"[WARN] Policy export skipped: {exc}")
 
     # ---- rollout ----
     obs, _ = env.reset()
     timestep = 0
     while simulation_app.is_running():
         with torch.inference_mode():
-            actions, _, _ = policy.act({"states": obs}, role="policy")
-            obs, _, terminated, truncated, _ = env.step(actions)
-        if args_cli.video:
-            timestep += 1
-            if timestep >= args_cli.video_length:
-                break
+            actions, _, act_info = runner.agent.act(obs, timestep=timestep, timesteps=0)
+            actions = act_info.get("mean_actions", actions)
+            obs, _, _, _, _ = env.step(actions)
+        timestep += 1
+        if args_cli.video and timestep >= args_cli.video_length:
+            break
 
     env.close()
 
 
-def _export_amp_policy_onnx(unwrapped_env, policy, path: str) -> None:
-    """Export the AMP actor as a plain ONNX model (policy obs -> joint pos targets)."""
+def _export_amp_policy(unwrapped_env, agent, export_dir: str) -> None:
+    """Export the AMP actor as TorchScript and ONNX (policy obs -> mean actions)."""
+    import copy
     import torch.nn as nn
 
-    obs_size = unwrapped_env.observation_space["policy"].shape[0]
-    dummy_obs = torch.zeros(1, obs_size, device="cpu")
+    # Use single-env space: batched observation_space is (num_envs, obs_dim).
+    obs_size = unwrapped_env.single_observation_space["policy"].shape[0]
+    device = agent.device
+    policy = agent.policy
+    preprocessor = agent._state_preprocessor
 
-    class _PolicyWrapper(nn.Module):
-        def __init__(self, p):
+    # Materialize lazy layers on the agent device before deep-copying for export.
+    with torch.inference_mode():
+        dummy = torch.zeros(1, obs_size, device=device)
+        states = preprocessor(dummy)
+        policy.act({"states": states}, role="policy")
+
+    class _PolicyExport(nn.Module):
+        def __init__(self, preprocessor, policy):
             super().__init__()
-            self._p = p.to("cpu")
+            # Deep-copy so export does not move the live agent modules off CUDA.
+            self.preprocessor = copy.deepcopy(preprocessor)
+            self.policy = copy.deepcopy(policy)
 
-        def forward(self, obs):
-            out, _, _ = self._p.act({"states": obs}, role="policy")
-            return out
+        def forward(self, obs: torch.Tensor) -> torch.Tensor:
+            states = self.preprocessor(obs)
+            _, _, outputs = self.policy.act({"states": states}, role="policy")
+            return outputs["mean_actions"]
 
-    wrapper = _PolicyWrapper(policy)
-    wrapper.eval()
+    module = _PolicyExport(preprocessor, policy).cpu().eval()
+    dummy_cpu = torch.zeros(1, obs_size)
+
+    pt_path = os.path.join(export_dir, "policy.pt")
+    try:
+        traced = torch.jit.script(module)
+    except Exception:
+        traced = torch.jit.trace(module, dummy_cpu)
+    traced.save(pt_path)
+    print(f"[INFO] Policy exported to {pt_path}")
+
+    onnx_path = os.path.join(export_dir, "policy.onnx")
     torch.onnx.export(
-        wrapper,
-        dummy_obs,
-        os.path.join(path, "policy.onnx"),
+        module,
+        dummy_cpu,
+        onnx_path,
         input_names=["obs"],
         output_names=["actions"],
         opset_version=11,
         export_params=True,
     )
-    print(f"[INFO] Policy exported to {path}/policy.onnx")
+    print(f"[INFO] Policy exported to {onnx_path}")
 
 
 if __name__ == "__main__":

@@ -73,36 +73,58 @@ if version.parse(skrl.__version__) < version.parse(SKRL_VERSION):
     )
     raise SystemExit(1)
 
-from skrl.utils.runner.torch import Runner
-
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.utils.io import dump_yaml
 from isaaclab_rl.skrl import SkrlVecEnvWrapper
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import whole_body_tracking.tasks  # noqa: F401  registers all envs
+from whole_body_tracking.utils.skrl_runner import AmpRunner
 
 # ---- per-stage AMP reward weights ----
+# Task-heavy early so velocity tracking is learned before style dominates.
+# Numerically, the discriminator reward signal is ~48× larger than the raw
+# task signal even after these corrections (disc_scale=0.5, w_style=0.3),
+# so keeping task weight high in Stages 0–1 is essential.
+#
+# Stage 2 stays at (0.60, 0.40) — same as stage 1 — rather than dropping
+# task weight to 0.55.  Under domain randomisation the effective style reward
+# degrades (policy motion diverges from clean reference clips), so back-
+# calculating: combined = 0.55×0.051 + 0.45×0.298 = 0.162 vs the stage-1
+# baseline of 0.174.  Holding task weight at 0.60 keeps the optimiser
+# focused on velocity tracking while DR ramps in; style pressure is reduced
+# via discriminator_reward_scale (0.7→0.5) instead.
 _STAGE_WEIGHTS = {
-    0: (0.3, 0.7),
-    1: (0.5, 0.5),
-    2: (0.5, 0.5),
-    3: (0.6, 0.4),
+    0: (0.7, 0.3),   # narrow cmds: robot must walk before style matters
+    1: (0.6, 0.4),   # full cmd range: still task-heavy
+    2: (0.6, 0.4),   # DR ramp: hold task weight; style pressure via disc scale
+    3: (0.55, 0.45), # mature policy: balanced (was 0.5/0.5, more conservative)
 }
 
 # ---- per-stage command ranges ----
+# Stage 2 narrows lateral range from ±0.5 → ±0.3 m/s.
+# vel_err_y / E[|cmd_y|] = 0.132 / 0.25 = 53% at ±0.5 (twice the forward error ratio).
+# At ±0.3: E[|cmd_y|] → 0.15 m/s → error ratio = 0.132/0.15 = 88%, which forces
+# the policy to genuinely reduce lateral error rather than settling for 53%.
+# The widen_velocity_commands curriculum y_final is also capped at 0.3 for stage 2
+# (see override below in main()), so the curriculum doesn't silently re-widen it.
+# Stage 3 restores the full ±0.5 once the policy is robust.
 import math
 _STAGE_CMD_RANGES = {
     0: dict(lin_vel_x=(-0.5, 0.5), lin_vel_y=(-0.3, 0.3), ang_vel_z=(-0.5, 0.5)),
-    1: dict(lin_vel_x=(-1.0, 1.0), lin_vel_y=(-0.5, 0.5), ang_vel_z=(-1.0, 1.0)),
-    2: dict(lin_vel_x=(-1.0, 1.0), lin_vel_y=(-0.5, 0.5), ang_vel_z=(-1.0, 1.0)),
-    3: dict(lin_vel_x=(-1.0, 1.0), lin_vel_y=(-0.5, 0.5), ang_vel_z=(-1.0, 1.0)),
+    1: dict(lin_vel_x=(-1.0, 2.0), lin_vel_y=(-0.5, 0.5), ang_vel_z=(-1.5, 1.5)),
+    2: dict(lin_vel_x=(-1.0, 2.0), lin_vel_y=(-0.3, 0.3), ang_vel_z=(-1.5, 1.5)),
+    3: dict(lin_vel_x=(-1.0, 2.0), lin_vel_y=(-0.5, 0.5), ang_vel_z=(-1.5, 1.5)),
 }
 
 
 @hydra_task_config(args_cli.task, "skrl_amp_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: dict):
     """Train with skrl AMP agent."""
+
+    # ---- resolve tracking checkpoint (frozen low level) ----
+    if args_cli.tracking_checkpoint is not None:
+        env_cfg.tracking_checkpoint = os.path.abspath(args_cli.tracking_checkpoint)
 
     # ---- resolve motion manifest ----
     manifest = cli_args.resolve_motion_manifest(args_cli.motion_manifest)
@@ -124,6 +146,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: dict):
     env_cfg.commands.base_velocity.ranges = mdp.UniformVelocityCommandCfg.Ranges(
         **cmd_ranges, heading=(-math.pi, math.pi)
     )
+
+    # Stage 2: cap the curriculum y_final at 0.3 to match _STAGE_CMD_RANGES[2].
+    # Without this, widen_velocity_commands still widens lateral to y_final=0.5,
+    # undoing the narrowed command range set above.
+    if stage == 2:
+        env_cfg.curriculum.widen_velocity_commands.params["y_final"] = 0.3
+        env_cfg.curriculum.widen_velocity_commands.params["y_init"]  = 0.2
 
     # ---- generic overrides ----
     if args_cli.num_envs:
@@ -170,10 +199,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: dict):
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
 
     # ---- runner ----
-    runner = Runner(env, agent_cfg)
+    runner = AmpRunner(env, agent_cfg)
     if args_cli.checkpoint:
         print(f"[INFO] Resuming from checkpoint: {args_cli.checkpoint}")
         runner.agent.load(args_cli.checkpoint)
+
+    print(f"[TensorBoard] tensorboard --logdir {log_root}")
+    print(f"[TensorBoard] experiment dir : {runner.agent.experiment_dir}")
 
     runner.run()
     env.close()
